@@ -1,0 +1,27 @@
+{
+  "name": "queen-zara-md",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "QUEEN ZARA MD WhatsApp bot \u2014 Wispbyte/Pterodactyl ready (Node 20+)",
+  "scripts": {
+    "start": "node telegram-bot.js",
+    "start:single": "node index.js",
+    "check": "node --check index.js && node --check telegram-bot.js && node --check src/lib/paths.js && node --check src/commands/handler.js && node --check src/commands/groups.js && node --check src/commands/audio.js && node --check src/commands/converter.js && node --check src/commands/media.js && node --check src/commands/owner.js && node --check src/commands/general.js && node --check src/commands/textmaker.js && node --check src/commands/downloader.js && node --check src/commands/ai.js && node --check src/commands/games.js && node --check src/commands/stalk.js && node --check src/commands/religion.js && node --check src/commands/utilities.js && node --check src/lib/menu.js && node --check src/lib/group-state.js && node --check src/lib/config.js && node --check src/lib/format.js"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "@napi-rs/canvas": "^1.2.1",
+    "@whiskeysockets/baileys": "^7.3.0",
+    "dotenv": "^16.4.7",
+    "ffmpeg-static": "^5.3.0",
+    "lottie-web": "^5.13.0",
+    "mumaker": "^2.0.0",
+    "node-webpmux": "^3.2.1",
+    "pino": "^9.6.0",
+    "sharp": "^0.35.6",
+    "qrcode": "^1.5.4"
+  }
+}

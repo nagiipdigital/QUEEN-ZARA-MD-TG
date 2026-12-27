@@ -1,0 +1,30 @@
+QUEEN ZARA MD - UTILITIES plan (probed live 2026-12-25, KnightBot API https://knightbotapi.stream)
+Quota at probe time: hour 300/300 FULL (day 3000). Wait for reset before live tests. Usage check: GET /api/usage?apikey=knight.
+
+ALREADY IN BOT (do NOT duplicate): .solve (safe math parser, general.js line ~1020, supports sqrt/×/÷/^ — RICHER than API calc), .ss/.ssweb (screenshots), .url (upload to URL), .age, .fliptext, .joke/.fact (general), .tts.
+
+NEW UTILITIES to add (8 commands, category UTILITIES, new file src/commands/utilities.js reusing knightJson/apiErrorReply/react/buildCaption/chunkText from ai.js):
+1. .translate <to> <text>  -> GET /api/tools/translate?text=...&to=so  (error without text: "Provide text (max 1000 characters)"; to=so param name PROBED but rate-limited before result seen — verify live; fallback param may be `lang`/`target`. Usage: .translate so <text>, default target 'so' Somali if only text given? Design: first arg if 2-letter code = target, else default 'en'... better: `.translate <text>` defaults to Somali 'so', `.translate <lang> <text>` explicit. Strip @mentions not needed here.)
+2. .weather <city> -> GET /api/tools/weather?city=Mogadishu VERIFIED: {city,region,country,condition,temperature,feelsLike,humidity,windKmh,isDay,todayMax,todayMin,rainChance,units:{temperature °C,wind km/h,humidity %,rainChance %},localTime,timezone}
+3. .define <word> -> GET /api/tools/define?q=serendipity VERIFIED: {word,phonetic,audio,meanings:[{partOfSpeech,definitions:[{definition,example}],synonyms:[]}]}. Param is q (empty -> "Provide an English word").
+4. .wiki <query> -> GET /api/tools/wiki?q=Mogadishu VERIFIED: {title,description,summary,thumbnail,url}. Show thumbnail image + caption if thumbnail present.
+5. .currency <amount> <FROM> <TO> -> GET /api/tools/currency?from=USD&to=EUR&amount=100 VERIFIED: {amount,from,rates:{EUR:93.5},date,source:"European Central Bank"}. Also no-arg default returned amount1 USD->INR 92.89. Design: .currency 100 USD EUR; also .currency 100 USD (rates vs EUR default? better show USD base table top rates). Keep simple: require amount+from+to OR amount+from (default to=EUR), usage otherwise.
+6. .shorturl <url> -> GET /api/tools/shorturl?url=... (error: "Provide a valid http(s) url"). Result shape NOT yet seen (rate limited) — likely {short/original/url}. Code defensively: result.short||result.shortUrl||result.url||result.result.
+7. .npm <package> -> GET /api/tools/npm?q=express (error "Provide q"). Result shape NOT seen (rate limited) — catalog says "Top 5 packages". Code defensively for array or {packages/results:[{name,version,description,linksnpm}]} — VERIFY live shape before finalizing formatting.
+8. .country <name> -> GET /api/tools/country?name=Somalia (error "Provide name (or a 2/3-letter code)"). Result shape NOT seen — catalog: "Capital, currency, flag". VERIFY live.
+9. .time [timezone] -> GET /api/tools/time VERIFIED no-arg: {timezone:"UTC",datetime:"Friday, 25 December 2026 at 13:47:27 UTC",utcOffset:"GMT+00:00",iso}. tz param variants (tz=, timezone=) NOT verified (rate limited). Design: try ?tz= first; if result.timezone still UTC and user passed one, retry ?timezone=. Default zone Africa/Mogadishu when no arg? Better: no arg = Africa/Mogadishu + UTC both shown? Keep: no arg -> tz=Africa/Mogadishu; verify live.
+10. .calc SKIPPED (duplicate of richer .solve) — do not add. Mention .solve in final summary.
+
+STILL TO VERIFY LIVE (rate-limited during probes): translate param/result, shorturl result, npm result shape, country result shape, time tz param. Probe each ONCE after quota resets, then write utilities.js formatting to match.
+
+WIRING (same pattern as stalk/religion/games):
+- src/lib/menu.js: import utilitiesCommandDefinitions, spread into registry after religion, listCategory('UTILITIES'), menu section ╭▣ 🛠️ UTILITIES ▣ after RELIGION, before OWNER.
+- src/commands/handler.js: import executeUtilitiesCommand/isUtilitiesCommand, icons UTILITIES:'🛠️', switch cases + default fallback branch (before downloader branch is fine).
+- package.json check: add node --check src/commands/utilities.js.
+- ai.js exports already available: knightJson, apiErrorReply, react, buildCaption, chunkText (buildCaption exported in stalk step).
+- Existing files must be RE-READ before editing (compaction rule).
+
+PROJECT STATE: /home/ubuntu/QUEEN-ZARA-MD, ESM, Baileys 7.3.0. Menu total 154 (141 + 8 GAMES + 3 STALK + 2 RELIGION). Categories order: General, ADMIN, AUDIO, CONVERTER, MEDIA TOOLS, TEXTMAKER, DOWNLOADER, AI COMMANDS, GAMES, STALK, RELIGION, (UTILITIES next), OWNER. Bot PID last 12618 (restart after changes, verify "connected to WhatsApp and online" in bot.log). Zip /home/ubuntu/QUEEN-ZARA-MD-updated.zip rebuild excluding node_modules/.auth_info/.env/bot.log/test-*.mjs/backup-before-general/data/tmp/*.bak (KEEP *.txt notes? previous zips included API-NOTES.txt — fine either way).
+Tests pattern: test-<x>.mjs mock sock {sent[],user,sendMessage,sendPresenceUpdate,readMessages,groupMetadata?} + createMessageHandler + textMsg helper; run timeout 600 node test-x.mjs. Exclude test-*.mjs from zip.
+FUN category still pending after UTILITIES (joke exists in general — FUN will use /api/fun/*, meme/roast/flirt/anime/gif/fake cards; .joke name taken so FUN joke = skip or alias carefully).
+Reply language: Somali Latin. User: Nagiip, owner number 252672339792.

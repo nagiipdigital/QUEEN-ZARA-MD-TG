@@ -1,0 +1,31 @@
+QUEEN ZARA MD - KnightBot API notes (verified live 2026-12-25)
+Base: https://knightbotapi.stream  Docs: https://knightbotapi.stream/docs
+Auth: ?apikey=knight (free demo key) or X-API-Key header. Override via KNIGHTBOT_API_KEY in .env (already in .env.example).
+Success shape: {success:true, result:{...}} ; errors: result.error ; hosted files expire 5 min; free YT max 10min/100MB; 429=rate limit (limits 30/min, 300/hr, 3000/day for key knight).
+
+DOWNLOADER (src/commands/downloader.js):
+- .play/.song -> GET /api/download/ytaudio?q=<query> OR ?url=<yt link> -> result {title,thumbnail,duration,format,url,download}
+- .video/.ytmp4 -> GET /api/download/ytmp4?q= OR ?url= -> same fields, format e.g. 480p
+- .spotify -> GET /api/spotify?url=<spotify track link ONLY, q= returns 400> -> {title,artist,thumbnail,duration,spotifyUrl,download}
+- .tiktok -> GET /api/download/tiktok?url= -> {title,thumbnail,download}
+- .instagram -> GET /api/download/instagram?url= -> {title,thumbnail,kind,count,media:[{type,download/url,...}]}
+- .facebook -> GET /api/download/facebook?url= -> {title,download}
+- Universal: GET /api/download?url=&type=mp3|mp4 (not used as command)
+- Caption order: .play/.song = thumbnail+beautified info caption FIRST then MP3. .video/.ytmp4 = video ONLY, info beautified inside video caption (NO separate thumbnail msg, owner request 16:24). Views intentionally omitted (owner: "views iska daa"). Channel from YouTube oEmbed author_name; duration fallback from watch-page lengthSeconds scrape (browser UA + CONSENT cookie). Caption box: ╭▣ <emoji> 𝗤𝗨𝗘𝗘𝗡 𝗭𝗔𝗥𝗔 𝗠𝗗 ▣ │ *PLATFORM* │ 🎶 *title* │ ⏱️ Duration │ 📺 Channel │ 🎧 Quality │ 🔗 url │ ╰────────────────◇ + 👑 𝐐𝐔𝐄𝐄𝐍 𝐙𝐀𝐑𝐀 𝐌𝐃 👑
+
+AI (src/commands/ai.js, NEW):
+- .ai/.gpt/.gemini/.mistral -> GET /api/ai/chat?q=<max 800 chars>[&model=gpt|gemini|mistral] -> result is plain STRING answer. Default (no model) also works.
+- .lyrics -> GET /api/lyrics?query=<song> (q= FAILS with "Provide query") -> {query,title,artist,album,thumbnail,lyrics}
+- .aiimage -> GET /api/ai/image?q=<prompt> (prompt= also works) -> returns JPEG BINARY directly (content-type image/jpeg), NOT JSON.
+- Image FX need PUBLIC url param: GET /api/img/grayscale?url= ; /api/img/blur?url=&level=1-100 ; /api/img/pixelate?url=&size=2-100 ; /api/img/circle?url=&size=64-2048 ; /api/img/upscale?url=&scale=2-4 ; /api/img/meme?url=&top=&bottom= ; /api/img/removebg?url= -> all return PNG binary.
+- /api/img/ascii?url=&width=20-160 -> JSON {width,height,ascii}; /api/img/colors?url=&count=2-12 -> JSON {colors:[{hex,rgb:[r,g,b],percent}]}
+- NOTE: existing .blur in MEDIA TOOLS (local sharp) kept; KnightBot blur NOT added to avoid name clash.
+- FX input: replied image -> sock.downloadMediaMessage({key,message:quoted},'buffer') fallback downloadContentFromMessage -> uploadPublic via uploadToCatbox (files.catbox.moe, PRIMARY) then uploadToTelegraph (telegra.ph). TelegraPh TLS was flaky in sandbox (SSL_ERROR_SYSCALL) so Catbox-first is essential. uploadToCatbox/uploadToTelegraph are now NAMED exports in src/commands/general.js (line ~955/966).
+
+PROJECT STATE:
+- Path /home/ubuntu/QUEEN-ZARA-MD, ESM, Baileys 7.3.0, Node 22. Bot PID last 8353 (restart after each change, log bot.log, start: nohup node index.js >> bot.log 2>&1 &).
+- Menu total 140 after AI (126 downloader era + 14 AI). Categories: General, ADMIN, AUDIO, CONVERTER, MEDIA TOOLS, TEXTMAKER (18 mumaker effects, caption 👑 𝐐𝐔𝐄𝐄𝐍 𝐙𝐀𝐑𝐀 𝐌𝐃 👑), DOWNLOADER (8), AI COMMANDS (14: ai,gpt,gemini,mistral,lyrics,aiimage,grayscale,pixelate,circle,upscale,meme,ascii,colors,removebg), OWNER.
+- .vv2 exists (live-cache first). Old borrowed caption "𝐆𝐄𝐍𝐄𝐑𝐀𝐓𝐄𝐃 𝐁𝐘 𝐍𝐀𝐆𝐈𝐈𝐏 𝐒𝐓𝐀𝐑 𝐌𝐃" REPLACED everywhere in textmaker with 👑 𝐐𝐔𝐄𝐄𝐍 𝐙𝐀𝐑𝐀 𝐌𝐃 👑 (menu footer "POWERED BY NAGIIP STAR 🔥" kept intentionally).
+- Zip: /home/ubuntu/QUEEN-ZARA-MD-updated.zip rebuild excluding node_modules, .auth_info, .env, bot.log, test-*.mjs, backup-before-general, data/tmp. package.json "check" script includes node --check for every commands file incl ai.js.
+- Tests: test-vv2.mjs, test-textmaker.mjs, test-downloader.mjs, test-downloader-info.mjs, test-downloader-caption.mjs, test-ai.mjs (pending run at compaction).
+- Reply language: Somali (Latin script). User: Nagiip, bot QUEEN ZARA MD, number 252672339792.
