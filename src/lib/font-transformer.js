@@ -114,6 +114,43 @@ export const fontStyles = {
   strike: { name: 'Strikethrough', transform: combining('\u0336') },
 };
 
+
+// ── Arabic fonts (.setbotfont when language = Arabic) ────────────────────────
+// Latin Unicode fonts (bold/italic/fancy...) do NOT exist for Arabic script
+// and must never be applied to Arabic runs — they would break shaping/RTL.
+// These styles work purely with Arabic presentation forms + combining marks
+// that keep the text readable in WhatsApp:
+function arabicPresentationForm(ch) {
+  const map = {
+    'ا': 'ﺍ', 'ب': 'ﺏ', 'ت': 'ﺕ', 'ث': 'ﺙ', 'ج': 'ﺝ', 'ح': 'ﺡ', 'خ': 'ﺥ',
+    'د': 'ﺩ', 'ذ': 'ﺫ', 'ر': 'ﺭ', 'ز': 'ﺯ', 'س': 'ﺱ', 'ش': 'ﺵ', 'ص': 'ﺹ',
+    'ض': 'ﺽ', 'ط': 'ﻁ', 'ظ': 'ﻅ', 'ع': 'ﻉ', 'غ': 'ﻍ', 'ف': 'ﻑ', 'ق': 'ﻕ',
+    'ك': 'ﻙ', 'ل': 'ﻝ', 'م': 'ﻡ', 'ن': 'ﻥ', 'ه': 'ﻩ', 'و': 'ﻭ', 'ي': 'ﻱ',
+    'أ': 'ﺃ', 'إ': 'ﺇ', 'آ': 'ﺁ', 'ة': 'ﺓ', 'ى': 'ﻯ', 'ؤ': 'ﺅ', 'ئ': 'ﺉ',
+  };
+  return map[ch] || ch;
+}
+function arabicWithMark(text, mark) {
+  return Array.from(String(text)).map((ch) => (ch === ' ' ? ch : ch + mark)).join('');
+}
+export const arabicFontStyles = {
+  ardefault: { name: 'Arabic Default (العربية)', transform: identity },
+  arbold: { name: 'Arabic Bold (عريض)', transform: (t) => Array.from(t).map(arabicPresentationForm).join('') },
+  arunderline: { name: 'Arabic Underline (تحته خط)', transform: (t) => arabicWithMark(t, '\u064B') },
+  arstrike: { name: 'Arabic Strikethrough (مشطوب)', transform: (t) => arabicWithMark(t, '\u0336') },
+  arfancy: { name: 'Arabic Decorated (مزخرف)', transform: (t) => `✦ ${String(t).trim()} ✦` },
+  arsmall: { name: 'Arabic Soft (ناعم)', transform: (t) => Array.from(t).map((ch) => (ch === ' ' ? ch : ch + '\u0652')).join('') },
+};
+export function isArabicFontKey(key) { return String(key || '').startsWith('ar'); }
+export function fontStyleForLanguage(fontKey, lang) {
+  if (lang === 'ar') {
+    if (isArabicFontKey(fontKey) && arabicFontStyles[fontKey]) return arabicFontStyles[fontKey];
+    return arabicFontStyles.ardefault;
+  }
+  if (isArabicFontKey(fontKey)) return fontStyles.default;
+  return fontStyles[fontKey] || fontStyles.default;
+}
+
 // Aliases accepted in .setbotfont <name>
 export const FONT_ALIASES = {
   normal: 'default', none: 'default', off: 'default',
@@ -123,11 +160,18 @@ export const FONT_ALIASES = {
   serifBold: 'serifbold', 'serif-bold': 'serifbold',
   strikethrough: 'strike', 'strike-through': 'strike',
   monospace2: 'monospace',
+  arabic: 'ardefault', arabicdefault: 'ardefault', 'arabic-default': 'ardefault',
+  arabicbold: 'arbold', 'arabic-bold': 'arbold', عريض: 'arbold',
+  arabicunderline: 'arunderline', 'arabic-underline': 'arunderline',
+  arabicstrike: 'arstrike', 'arabic-strike': 'arstrike', arabicstrikethrough: 'arstrike',
+  arabicfancy: 'arfancy', 'arabic-fancy': 'arfancy', مزخرف: 'arfancy',
+  arabicsoft: 'arsmall', arabicsmall: 'arsmall', ناعم: 'arsmall',
 };
 
 export function normalizeFontName(name) {
   const v = String(name || '').trim().toLowerCase();
   if (fontStyles[v]) return v;
+  if (arabicFontStyles[v]) return v;
   if (FONT_ALIASES[v]) return FONT_ALIASES[v];
   const noSpace = v.replace(/[\s_-]+/g, '');
   if (fontStyles[noSpace]) return noSpace;
@@ -137,16 +181,28 @@ export function normalizeFontName(name) {
 
 export function getCurrentFont() {
   const f = readBotFont();
-  return fontStyles[f] ? f : 'default';
+  return (fontStyles[f] || arabicFontStyles[f]) ? f : 'default';
 }
 
 export function getFontDisplayName(fontKey) {
-  return fontStyles[fontKey]?.name || 'Default';
+  return arabicFontStyles[fontKey]?.name || fontStyles[fontKey]?.name || 'Default';
 }
+
+function readBotLanguage() {
+  try {
+    if (existsSync(SETTINGS_FILE)) {
+      const raw = JSON.parse(readFileSync(SETTINGS_FILE, 'utf8'));
+      const v = String(raw.language || 'en').toLowerCase();
+      return ['ar','so','en'].includes(v) ? v : 'en';
+    }
+  } catch {}
+  return 'en';
+}
+export function hasArabicText(text) { return /[؀-ۿݐ-ݿﭐ-﷿ﹰ-﻿]/.test(String(text || '')); }
 
 /** Transform a single text run (no exclusions) with the given style. */
 export function transformWithFont(text, fontKey) {
-  const style = fontStyles[fontKey] || fontStyles.default;
+  const style = fontStyleForLanguage(fontKey, readBotLanguage());
   return style.transform(String(text));
 }
 
@@ -162,12 +218,20 @@ const PROTECT_RE = /(```[\s\S]*?```|`[^`\n]*`|https?:\/\/[^\s]+|www\.[^\s]+|\b[a
 
 export function transformBotText(text, fontKey) {
   const key = fontKey || getCurrentFont();
-  if (!text || key === 'default') return text;
-  const style = fontStyles[key] || fontStyles.default;
+  if (!text) return text;
+  const lang = readBotLanguage();
+  const style = fontStyleForLanguage(key, lang);
   if (style.transform === identity) return text;
   const parts = String(text).split(PROTECT_RE);
   // Odd indices are the captured protected segments.
-  return parts.map((part, i) => (i % 2 === 1 ? part : style.transform(part))).join('');
+  // Arabic runs are NEVER touched by Latin fonts (they would break RTL
+  // shaping) — only Arabic styles (ar*) may transform them.
+  return parts.map((part, i) => {
+    if (i % 2 === 1) return part;
+    if (hasArabicText(part) && !isArabicFontKey(key)) return part;
+    if (!hasArabicText(part) && isArabicFontKey(key)) return part;
+    return style.transform(part);
+  }).join('');
 }
 
 /** Apply the currently selected bot font (used by the send wrapper). */

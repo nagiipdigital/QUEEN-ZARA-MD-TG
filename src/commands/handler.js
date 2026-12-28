@@ -1,3 +1,6 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import sharp from 'sharp';
 import { commandRegistry, buildMenu } from '../lib/menu.js';
 import { formatRuntime, getMessageText, userNumber } from '../lib/format.js';
 import { executeGroupCommand, isGroupCommand, moderateGroupMessage } from './groups.js';
@@ -16,7 +19,8 @@ import {
   cacheMessageForAntidelete, executeOwnerCommand, getEffectivePrefix,
   getOwnerSettings, handleAutoFeatures, isBotOwner, isOwnerCommand,
 } from './owner.js';
-import { getBotName, getBotDesc, getBotImageUrl, getBotSongUrl, downloadUrlBuffer, DEFAULT_MENU_IMAGE_URL, DEFAULT_MENU_AUDIO_URL } from '../lib/bot-settings.js';
+import { getBotName, getBotDesc, getBotImageUrl, getBotSongUrl, downloadUrlBuffer, DEFAULT_MENU_IMAGE_URL, DEFAULT_MENU_AUDIO_URL, isMenuImageEnabled, isMenuAudioEnabled } from '../lib/bot-settings.js';
+import { t as tr, categoryTitle, localizedDescription, getBotLanguage } from '../lib/i18n.js';
 import { applyBotFont, transformBotText, getCurrentFont } from '../lib/font-transformer.js';
 
 // Menu media is stored on Catbox and fetched once per URL. Preloading at bot
@@ -25,6 +29,7 @@ let menuImageBuffer = null;
 let menuImageUrl = '';
 let menuAudioBuffer = null;
 let menuAudioUrl = '';
+let menuAssetsPreloadPromise = null;
 
 async function resolveAsset(url, cache, label) {
   if (!url) return null;
@@ -54,59 +59,144 @@ async function resolveMenuAudioBuffer() {
 }
 
 export async function preloadMenuAssets() {
-  await Promise.all([resolveMenuImageBuffer(), resolveMenuAudioBuffer()]);
+  if (!menuAssetsPreloadPromise) {
+    menuAssetsPreloadPromise = Promise.all([resolveMenuImageBuffer(), resolveMenuAudioBuffer()])
+      .catch(error => console.warn('[menu] preload failed:', error.message))
+      .finally(() => { menuAssetsPreloadPromise = null; });
+  }
+  return menuAssetsPreloadPromise;
+}
+
+// ── Local fallback media ──────────────────────────────────────────────────────
+// If Catbox is down/slow, .menu must STILL appear. The repo ships local
+// copies in assets/ — load them lazily so the menu works 100% offline too.
+const ASSETS_DIR = join(process.cwd(), 'assets');
+let localImageBuffer = null;
+let localImageTried = false;
+let localAudioBuffer = null;
+let localAudioTried = false;
+
+function loadLocalImage() {
+  if (localImageTried) return localImageBuffer;
+  localImageTried = true;
+  for (const name of ['menu.jpg', 'menu.png']) {
+    try {
+      const p = join(ASSETS_DIR, name);
+      if (existsSync(p)) { localImageBuffer = readFileSync(p); break; }
+    } catch {}
+  }
+  return localImageBuffer;
+}
+
+function loadLocalAudio() {
+  if (localAudioTried) return localAudioBuffer;
+  localAudioTried = true;
+  try {
+    const p = join(ASSETS_DIR, 'menu.mp3');
+    if (existsSync(p)) localAudioBuffer = readFileSync(p);
+  } catch {}
+  return localAudioBuffer;
+}
+
+// ── Instant menu media (local-first) ──────────────────────────────────────────
+// .menu must arrive as ONE message (image + commands caption) immediately.
+// The local assets/ files are already on disk — zero network wait. The
+// Catbox URL is only fetched in the background to refresh the cache for
+// next time; it NEVER blocks the current .menu.
+// The picture is shrunk once (800px/156KB → 400px/~50KB, ~20ms) so the
+// WhatsApp upload finishes in a few hundred ms instead of ~2s — the
+// menu picture, its caption and the music all land together.
+let fastMenuImageBuffer = null;
+let fastMenuImageSource = null;
+
+async function getFastMenuImage() {
+  const source = (menuImageBuffer?.length && menuImageUrl === (getBotImageUrl() || DEFAULT_MENU_IMAGE_URL))
+    ? menuImageBuffer
+    : loadLocalImage();
+  if (!source?.length) return null;
+  if (fastMenuImageBuffer && fastMenuImageSource === source) return fastMenuImageBuffer;
+  try {
+    const small = await sharp(source)
+      .resize(400, 400, { fit: 'cover' })
+      .jpeg({ quality: 72, progressive: true })
+      .toBuffer();
+    if (small?.length) {
+      fastMenuImageBuffer = small;
+      fastMenuImageSource = source;
+      return small;
+    }
+  } catch (error) {
+    console.warn('[menu] image shrink failed, using original:', error.message);
+  }
+  return source;
+}
+
+function instantMenuAudio() {
+  // Custom song set via .setbotsong lives on Catbox — use the cached copy
+  // if we have it; otherwise fall through to the local default song so
+  // .menu still plays music instantly, then refresh in background.
+  const customUrl = getBotSongUrl();
+  if (customUrl && menuAudioBuffer?.length && menuAudioUrl === customUrl) return menuAudioBuffer;
+  return loadLocalAudio() || menuAudioBuffer || null;
+}
+
+function refreshMenuMediaInBackground() {
+  // Fire-and-forget: downloads the Catbox image/song into cache for the
+  // NEXT .menu. Errors are swallowed — local assets already covered us.
+  void resolveMenuImageBuffer().catch(() => {});
+  void resolveMenuAudioBuffer().catch(() => {});
 }
 
 function buildHelp({ prefix, target }) {
+  const lang = getBotLanguage();
   if (!target) {
     const categories = [...new Set(commandRegistry.map(c => c.category))];
     const sections = categories.map(category => {
       const cmds = commandRegistry.filter(c => c.category === category);
-      const icons = { 'General': '🌐', 'ADMIN COMMANDS': '👮‍♂️', 'AUDIO COMMANDS': '🎙️', 'CONVERTER': '🔄', 'OWNER COMMANDS': '🔒', 'MEDIA TOOLS': '🎨', 'TEXTMAKER': '🔤', 'DOWNLOADER': '📥', 'AI COMMANDS': '🤖', 'GAMES': '🎮', 'STALK': '🕵️', 'RELIGION': '📖', 'UTILITIES': '🛠️', 'BOT SETTINGS': '⚙️' };
-      const icon = icons[category] || '🎙️';
       const lines = cmds.map(c => `│➽ ${prefix}${c.name}`).join('\n');
-      return `╭▣ ${icon} ${category.toUpperCase()} ▣\n${lines}\n╰────────────────◇`;
+      return `╭▣ ${categoryTitle(category, lang)} ▣\n${lines}\n╰────────────────◇`;
     }).join('\n\n');
     return `╔▣ ${getBotName()} ▣
 ┃
-┃👑╔◉ Help Menu
-┃💎╏ Commands : ${commandRegistry.length}
-┃🔖╏ Prefix: [ ${prefix} ]
+┃👑╔◉ ${tr('helpMenu', lang)}
+┃💎╏ ${tr('commands', lang)} : ${commandRegistry.length}
+┃🔖╏ ${tr('prefix', lang)}: [ ${prefix} ]
 ┃
-╰◇ *COMMAND CATEGORIES* ◇✤
+╰◇ *${tr('commandCategories', lang)}* ◇✤
 
 ${sections}
 
-╭▣ 💡 HOW TO USE ▣
+╭▣ 💡 ${tr('howToUse', lang)} ▣
 │➽ ${prefix}help <command>
-│   Example: ${prefix}help kick
+│   ${tr('exampleHelp', lang)}: ${prefix}help kick
 ╰────────────────◇
 
 © *${getBotDesc()}*`;
   }
   const entry = commandRegistry.find(c => c.name === target);
-  if (!entry) return `❌ The command ${prefix}${target} has not been implemented yet.\n\nType ${prefix}help to see all commands.`;
+  if (!entry) return `❌ ${prefix}${target} ${tr('notImplemented', lang)}\n\n${tr('typeHelp', lang)} ${prefix}help ${tr('toSeeCommands', lang)}`;
+  const desc = localizedDescription(entry.name, lang) || entry.description;
   return `╭━━〔 👑 ${getBotName()} 〕━━╮
 ┃
-┃ ⚙️ Command : ${prefix}${entry.name}
-┃ 📂 Category: ${entry.category}
+┃ ⚙️ ${tr('command', lang)} : ${prefix}${entry.name}
+┃ 📂 ${tr('category', lang)}: ${categoryTitle(entry.category, lang)}
 ┃
-┃ 📝 Description:
-┃ ${entry.description}
+┃ 📝 ${tr('description', lang)}:
+┃ ${desc}
 ┃
-┃ 💡 Usage:
+┃ 💡 ${tr('usage', lang)}:
 ┃ ${entry.usage}
 ┃
 ╰━━━━━━━━━━━━━━━━━━━━╯
 
-Type ${prefix}help to see all commands.`;
+${tr('typeHelp', lang)} ${prefix}help ${tr('toSeeCommands', lang)}`;
 }
 
 const knownGroupJids = new Set();
 export function getKnownGroupJids() { return [...knownGroupJids]; }
 export function noteGroupJid(jid) { if (jid?.endsWith('@g.us')) knownGroupJids.add(jid); }
 
-export function createMessageHandler({ sock, startedAt, mode: bootMode, prefix: bootPrefix, ownerNumber }) {
+export function createMessageHandler({ sock, startedAt, mode: bootMode, prefix: bootPrefix, ownerNumber: bootOwnerNumber }) {
   return async function handleMessage(event) {
     if (event.type && event.type !== 'notify') return;
     for (const msg of event.messages ?? []) {
@@ -116,11 +206,20 @@ export function createMessageHandler({ sock, startedAt, mode: bootMode, prefix: 
       const settings = getOwnerSettings();
       const prefix = getEffectivePrefix(bootPrefix);
       const mode = settings.mode === 'private' ? 'Private' : 'Public';
+      // Resolve the owner number LIVE on every message. The value captured
+      // at boot is '' whenever .env had no OWNER_NUMBER yet (fresh pairing),
+      // which made .menu/owner checks fail until a manual restart. Live
+      // resolution (boot value → linked sock.user.id → .env) fixes that.
+      let ownerNumber = bootOwnerNumber || '';
+      if (!ownerNumber) {
+        const linked = String(sock.user?.id || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+        if (/^\d{8,15}$/.test(linked)) ownerNumber = linked;
+      }
       // Cache for antidelete + auto features run even for status/messages
       // that are not commands (status@broadcast included for auto-view/react).
-      cacheMessageForAntidelete(msg);
+      try { cacheMessageForAntidelete(msg); } catch (error) { console.error('[antidelete-cache]', error.message); }
       // Cache + pre-download view-once media while its URL is fresh (.vv).
-      cacheViewOnceMessage(sock, msg);
+      try { cacheViewOnceMessage(sock, msg); } catch (error) { console.error('[viewonce-cache]', error.message); }
       handleAutoFeatures({ sock, msg, ownerNumber }).catch(error => console.error('[auto-features]', error.message));
       if (jid === 'status@broadcast') continue;
       const timestampSeconds = Number(msg.messageTimestamp?.toString?.() ?? msg.messageTimestamp ?? 0);
@@ -136,7 +235,16 @@ export function createMessageHandler({ sock, startedAt, mode: bootMode, prefix: 
       }
 
       const [rawCommand, ...args] = body.slice(prefix.length).trim().split(/\s+/);
-      const command = rawCommand?.toLowerCase();
+      // Arabic/Somali command aliases: the canonical names (.menu, .help...)
+      // always work, and typing the localized name works too.
+      const COMMAND_ALIASES = {
+        'القائمة': 'menu', 'مساعدة': 'help', 'حالة': 'alive', 'بينغ': 'ping',
+        'إعدادات': 'botsettings', 'اللغة': 'setlanguage', 'خط': 'setbotfont',
+        'المالك': 'owner', 'وقتالتشغيل': 'runtime',
+        'caawin': 'help', 'xaalad': 'alive', 'luuqad': 'setlanguage', 'settings-ka': 'botsettings',
+      };
+      const rawLower = rawCommand?.toLowerCase();
+      const command = COMMAND_ALIASES[rawLower] || rawLower;
       if (!command) continue;
       // Private mode: only the owner may use commands (getpp stays public).
       const ownerSender = isBotOwner({ sock, msg, ownerNumber });
@@ -161,68 +269,94 @@ export function createMessageHandler({ sock, startedAt, mode: bootMode, prefix: 
               await sock.sendMessage(jid, { react: { text: '🚀', key: msg.key } }).catch(error => {
                 console.warn('Could not react to menu command:', error.message);
               });
-              await reply('Loading...');
-              const menuText = buildMenu({
-                jid: msg.key.participant || jid,
-                startedAt,
-                mode,
-                prefix,
-                ownerNumber,
-                ownerName: sock.user?.name || sock.user?.verifiedName,
-                speedMs: Date.now() - menuStartedAt,
-              });
-              const resolvedMenuImage = await resolveMenuImageBuffer();
-              if (resolvedMenuImage?.length) {
-                try {
-                  await sendFont(jid, { image: resolvedMenuImage, caption: menuText }, { quoted: msg });
-                } catch (error) {
-                  console.warn('[menu] image send failed, falling back to text:', error.message);
-                  await reply(menuText);
-                }
-              } else {
-                await reply(menuText);
+              // "Loading..." first — exactly as before. Then ONE menu
+              // moment: picture + full commands caption AND the music
+              // are sent together (in parallel, small 400px picture) so
+              // they all arrive at the same time, fast.
+              await reply(tr('loading')).catch(error => console.warn('[menu] Loading... send failed:', error.message));
+              let menuText = '';
+              try {
+                menuText = buildMenu({
+                  jid: msg.key.participant || jid,
+                  startedAt,
+                  mode,
+                  prefix,
+                  ownerNumber,
+                  ownerName: sock.user?.name || sock.user?.verifiedName,
+                  speedMs: Date.now() - menuStartedAt,
+                });
+              } catch (error) {
+                console.error('[menu] buildMenu failed:', error.message);
+                menuText = `👑 ${getBotName()}\n\n✅ ${tr('online')} — ${tr('typeHelp')} ${prefix}help ${tr('toSeeCommands')}`;
               }
-              // Menu music right after the image + commands caption.
-              const resolvedMenuAudio = await resolveMenuAudioBuffer();
-              if (resolvedMenuAudio?.length) {
+              // Picture + caption and music TOGETHER (parallel sends).
+              // Picture is the small 400px local/custom image, so the
+              // upload is fast and both land at the same moment.
+              const menuImagePromise = (async () => {
+                if (!isMenuImageEnabled()) { await reply(menuText).catch(e => console.error('[menu] text send failed:', e.message)); return; }
+                const menuImage = await getFastMenuImage().catch(() => null);
+                if (menuImage?.length) {
+                  try {
+                    await sendFont(jid, { image: menuImage, caption: menuText }, { quoted: msg });
+                    return;
+                  } catch (error) {
+                    console.warn('[menu] image send failed, falling back to text:', error.message);
+                  }
+                }
+                await reply(menuText).catch(e => console.error('[menu] text send failed:', e.message));
+              })();
+              const menuAudioPromise = (async () => {
                 try {
-                  await sock.sendMessage(jid, {
-                    audio: resolvedMenuAudio,
-                    mimetype: 'audio/mpeg',
-                    fileName: `${getBotName()} - Menu Music.mp3`,
-                  }, { quoted: msg });
+                  if (!isMenuAudioEnabled()) return;
+                  const menuAudio = instantMenuAudio();
+                  if (menuAudio?.length) {
+                    await sock.sendMessage(jid, {
+                      audio: menuAudio,
+                      mimetype: 'audio/mpeg',
+                      fileName: `${getBotName()} - Menu Music.mp3`,
+                    }, { quoted: msg });
+                  }
                 } catch (error) {
                   console.warn('[menu] audio send failed:', error.message);
                 }
-              }
+              })();
+              await Promise.allSettled([menuImagePromise, menuAudioPromise]);
+              // Refresh Catbox cache in the background for next time —
+              // never blocks this .menu.
+              refreshMenuMediaInBackground();
             }
             break;
           case 'help': {
             const target = args[0]?.toLowerCase();
             const helpText = buildHelp({ prefix, target });
-            // Bare .help (full list) uses the menu image + caption, same as
-            // .menu. .help <command> details stay as plain text.
-            const resolvedHelpImage = !target ? await resolveMenuImageBuffer() : null;
-            if (!target && resolvedHelpImage?.length) {
-              try {
-                await sendFont(jid, { image: resolvedHelpImage, caption: helpText }, { quoted: msg });
-              } catch (error) {
-                console.warn('[help] image send failed, falling back to text:', error.message);
-                await reply(helpText);
+            // Bare .help (full list): picture + caption together, fast —
+            // same as .menu. .help <command> details stay plain text.
+            if (!target) {
+              const helpImage = isMenuImageEnabled() ? await getFastMenuImage().catch(() => null) : null;
+              if (helpImage?.length) {
+                try {
+                  await sendFont(jid, { image: helpImage, caption: helpText }, { quoted: msg });
+                } catch (error) {
+                  console.warn('[help] image send failed, falling back to text:', error.message);
+                  await reply(helpText).catch(e => console.error('[help] text send failed:', e.message));
+                }
+              } else {
+                await reply(helpText).catch(error => console.error('[help] text send failed:', error.message));
               }
+              refreshMenuMediaInBackground();
             } else {
-              await reply(helpText);
+              await reply(helpText).catch(error => console.error('[help] text send failed:', error.message));
             }
             break;
           }
           case 'ping':
-            await reply(`🏓 Pong! ${getBotName()} is online.\n⏱️ Runtime: ${formatRuntime((Date.now() - startedAt) / 1000)}`);
+            await reply(`🏓 ${tr('pong')} ${getBotName()}\n⏱️ ${tr('runtime')}: ${formatRuntime((Date.now() - startedAt) / 1000)}`);
             break;
           case 'alive':
-            await reply(`╭━━〔 👑 ${getBotName()} 〕━━╮\n┃ 🚀 Status: Online\n┃ ⚙️ Mode: ${mode}\n┃ ⏱️ Runtime: ${formatRuntime((Date.now() - startedAt) / 1000)}\n╰━━━━━━━━━━━━━━━━━━━━╯`);
+            await reply(`╭━━〔 👑 ${getBotName()} 〕━━╮\n┃ 🚀 ${tr('online')}: ✅\n┃ ⚙️ ${tr('mode')}: ${mode === 'Private' ? tr('privateMode') : tr('publicMode')}\n┃ ⏱️ ${tr('runtime')}: ${formatRuntime((Date.now() - startedAt) / 1000)}\n╰━━━━━━━━━━━━━━━━━━━━╯`);
             break;
           case 'runtime':
-            await reply(`⏱️ ${getBotName()} runtime: ${formatRuntime((Date.now() - startedAt) / 1000)}`);
+            await reply(`⏱️ ${getBotName()} ${tr('runtime')}: ${formatRuntime((Date.now() - startedAt) / 1000)}`);
             break;
           case 'owner':
             {
@@ -231,7 +365,7 @@ export function createMessageHandler({ sock, startedAt, mode: bootMode, prefix: 
               // works after pairing-code linking, even if .env was empty.
               const linkedNumber = String(sock.user?.id || '').split('@')[0].split(':')[0].replace(/\D/g, '');
               const shownOwner = ownerNumber || (/^\d{8,15}$/.test(linkedNumber) ? linkedNumber : '');
-              await reply(shownOwner ? `👑 ${getBotName()} Owner: +${shownOwner}` : 'The owner number is not configured. Add OWNER_NUMBER to .env.');
+              await reply(shownOwner ? `👑 ${getBotName()} Owner: +${shownOwner}` : tr('notConfigured') + ' — OWNER_NUMBER (.env)');
             }
             break;
           case 'tts':
@@ -348,12 +482,6 @@ export function createMessageHandler({ sock, startedAt, mode: bootMode, prefix: 
           case 'weather':
           case 'define':
           case 'wiki':
-          case 'currency':
-          case 'shorturl':
-          case 'npm':
-          case 'country':
-          case 'worldtime':
-          case 'time':
             await executeUtilitiesCommand({ sock, msg, command, args, reply });
             break;
           case 'mode':
@@ -383,6 +511,8 @@ export function createMessageHandler({ sock, startedAt, mode: bootMode, prefix: 
           case 'setbotsong':
           case 'setbotdesc':
           case 'setbotfont':
+          case 'setlanguage':
+          case 'botsettings':
             await executeOwnerCommand({ sock, msg, command, args, reply, ownerNumber, startedAt, prefix });
             break;
           default:
@@ -416,7 +546,7 @@ export function createMessageHandler({ sock, startedAt, mode: bootMode, prefix: 
         }
       } catch (error) {
         console.error(`[command:${command}]`, error);
-        await reply('⚠️ An error occurred while running that command. Please check permissions and try again.').catch(() => {});
+        await reply(tr('errorOccurred')).catch(() => {});
       }
     }
   };

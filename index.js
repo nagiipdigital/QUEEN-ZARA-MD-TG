@@ -8,7 +8,7 @@ import makeWASocket, { DisconnectReason, useMultiFileAuthState } from '@whiskeys
 import { config } from './src/lib/config.js';
 import { persistOwnerNumber } from './src/lib/config.js';
 import { createMessageHandler, getKnownGroupJids, preloadMenuAssets } from './src/commands/handler.js';
-import { startScheduleTimer, checkSchedulesOnce } from './src/lib/schedule.js';
+import { startScheduleTimer, stopScheduleTimer, checkSchedulesOnce } from './src/lib/schedule.js';
 import { getGroupSettings } from './src/lib/group-state.js';
 import { handleGroupParticipantUpdate } from './src/commands/groups.js';
 import { ensureDefaultBio, handleAntideleteRevoke, handleIncomingCall } from './src/commands/owner.js';
@@ -20,15 +20,22 @@ const startedAt = Date.now();
 let sock;
 let shuttingDown = false;
 let reconnectTimer;
+let reconnectAttempts = 0;
+let startInProgress = false;
 let pairingRequested = false;
 let requestedPairingNumber = '';
 let lastPairingQr = '';
+let lastPairingCode = '';
+let pairingCodeAttempts = 0;
+let scheduleTimerStarted = false;
 const pairingMode = process.env.QUEEN_PAIR_MODE === 'qr' ? 'qr' : 'number';
+
 function notifyController(message) {
   if (typeof process.send === 'function') {
     try { process.send(message); } catch {}
   }
 }
+
 const welcomeMarker = join(config.authDir, 'welcome-sent');
 // The welcome has already been delivered in this linked session; persist that fact across restarts.
 let welcomeSent = existsSync(welcomeMarker);
@@ -59,8 +66,87 @@ async function getPairingNumber() {
   }
 }
 
+// ── Connection-close policy ───────────────────────────────────────────────────
+// 401 loggedOut      → session removed on WhatsApp: NEVER auto-reconnect (it
+//                      loops forever and can get the number flagged). Exit so
+//                      Telegram tells the user to pair again.
+// 440 connectionReplaced → another client took over this session: NEVER
+//                      reconnect (two sockets fighting = instant drop loop).
+// 515 restartRequired  → normal after pairing: reconnect IMMEDIATELY.
+// 408 / 428 / 503 / others → transient network drops: reconnect with backoff.
+const NO_RECONNECT_CODES = new Set([
+  DisconnectReason.loggedOut,           // 401
+  DisconnectReason.connectionReplaced,  // 440
+]);
+
+function scheduleReconnect(statusCode) {
+  if (shuttingDown) return;
+  clearTimeout(reconnectTimer);
+  let delay;
+  if (statusCode === DisconnectReason.restartRequired) {
+    // 515 right after pairing/link: Baileys expects an instant restart.
+    delay = 1000;
+    reconnectAttempts = 0;
+  } else {
+    reconnectAttempts += 1;
+    // 3s, 5s, 10s, 20s, 30s, 30s... capped — survives flaky networks/hosts
+    // without hammering WhatsApp or giving up permanently.
+    delay = Math.min(3000 * Math.pow(1.6, reconnectAttempts - 1), 30000);
+    delay = Math.round(delay);
+  }
+  console.log(`[reconnect] WhatsApp connection closed (code ${statusCode ?? 'unknown'}). Reconnecting in ${delay}ms (attempt ${reconnectAttempts})...`);
+  reconnectTimer = setTimeout(() => {
+    start().catch(err => {
+      console.error('Reconnect error:', err.message);
+      // start() itself failed before any socket existed — retry once more
+      // through the same backoff path instead of dying silently.
+      scheduleReconnect(undefined);
+    });
+  }, delay);
+  if (typeof reconnectTimer.unref === 'function') reconnectTimer.unref();
+}
+
+async function requestPairingCodeWithRetry(socket) {
+  const number = requestedPairingNumber || config.pairingNumber;
+  if (!/^\d{8,15}$/.test(String(number || ''))) {
+    throw new Error('No valid pairing number. Send your number again from Telegram /start.');
+  }
+  // WhatsApp rate-limits requestPairingCode: a 2nd call while one is pending
+  // throws. Retry a few times with growing delays so a transient failure
+  // (or the "code ready" message arriving before the code itself) no longer
+  // leaves the user with an empty pairing message.
+  let lastError;
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    try {
+      const code = await socket.requestPairingCode(number);
+      const clean = String(code || '').trim();
+      if (clean) return clean;
+      lastError = new Error('WhatsApp returned an empty pairing code');
+    } catch (error) {
+      lastError = error;
+    }
+    if (attempt < 4) await new Promise(r => setTimeout(r, attempt * 3000));
+  }
+  throw lastError || new Error('Could not request a pairing code');
+}
+
 async function start() {
-  await preloadMenuAssets().catch(error => console.warn('[menu] preload failed:', error.message));
+  // Guard: never run two start()s at once. Overlapping sockets on the same
+  // session are the #1 cause of "connected, then immediately stopped" —
+  // the second socket replaces the first (440) and both die.
+  if (startInProgress) return;
+  startInProgress = true;
+  try {
+    await startInner();
+  } finally {
+    startInProgress = false;
+  }
+}
+
+async function startInner() {
+  // Warm the Catbox menu cache in the BACKGROUND — .menu itself uses the
+  // local assets/ files instantly and never waits on the network.
+  void preloadMenuAssets().catch(error => console.warn('[menu] preload failed:', error.message));
   const { state, saveCreds } = await useMultiFileAuthState(config.authDir);
   if (!state.creds.registered) {
     if (pairingMode === 'number') {
@@ -68,6 +154,16 @@ async function start() {
       if (!config.ownerNumber) config.ownerNumber = requestedPairingNumber;
     }
   }
+
+  // Dispose of the previous socket before creating a new one. Without this,
+  // every reconnect leaked a live socket + listeners, and stale sockets kept
+  // emitting connection.update events that fought the new connection.
+  if (sock) {
+    try { sock.ev.removeAllListeners?.(); } catch {}
+    try { sock.end(undefined); } catch {}
+    sock = undefined;
+  }
+
   sock = makeWASocket({
     auth: state,
     logger: pino({ level: process.env.LOG_LEVEL || 'silent' }),
@@ -75,32 +171,47 @@ async function start() {
     markOnlineOnConnect: false,
     syncFullHistory: false,
     autoConnect: false,
+    // Keep the socket alive through host/network hiccups instead of letting
+    // a single missed ping drop WhatsApp entirely.
+    keepAliveIntervalMs: 25000,
+    connectTimeoutMs: 60000,
+    defaultQueryTimeoutMs: 60000,
+    retryRequestDelayMs: 2000,
+    maxMsgRetryCount: 5,
   });
+
+  // Capture THIS socket instance: events from a stale socket must never be
+  // acted on after a reconnect replaced it.
+  const currentSock = sock;
 
   sock.ev.on('creds.update', saveCreds);
   sock.ev.on('messages.upsert', createMessageHandler({
-    sock, startedAt, mode: config.mode, prefix: config.prefix, ownerNumber: config.ownerNumber,
+    sock: currentSock, startedAt, mode: config.mode, prefix: config.prefix, ownerNumber: config.ownerNumber,
   }));
   // Antidelete: watch for REVOKE protocol messages (deleted messages).
   sock.ev.on('messages.upsert', event => {
+    if (sock !== currentSock) return;
     for (const msg of event.messages ?? []) {
       const protocol = msg.message?.protocolMessage;
       if (protocol?.type === 0 && protocol.key?.id) { // Type.REVOKE === 0
-        handleAntideleteRevoke({ sock, update: { key: protocol.key }, ownerNumber: config.ownerNumber })
+        handleAntideleteRevoke({ sock: currentSock, update: { key: protocol.key }, ownerNumber: config.ownerNumber })
           .catch(error => console.error('[antidelete]', error.message));
       }
     }
   });
   // Anticall: reject incoming calls + send the anticall template message.
   sock.ev.on('call', calls => {
+    if (sock !== currentSock) return;
     for (const call of calls ?? []) {
-      handleIncomingCall({ sock, call }).catch(error => console.error('[anticall]', error.message));
+      handleIncomingCall({ sock: currentSock, call }).catch(error => console.error('[anticall]', error.message));
     }
   });
   sock.ev.on('group-participants.update', update => {
-    handleGroupParticipantUpdate(sock, update).catch(error => console.error('[group participants]', error.message));
+    if (sock !== currentSock) return;
+    handleGroupParticipantUpdate(currentSock, update).catch(error => console.error('[group participants]', error.message));
   });
   sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
+    if (sock !== currentSock) return; // stale socket — ignore entirely
     if (connection === 'connecting') console.log(`🔄 ${getBotName()}: connecting to WhatsApp...`);
     if (qr && !state.creds.registered) {
       if (pairingMode === 'qr') {
@@ -110,9 +221,10 @@ async function start() {
         }
       } else if (!pairingRequested) {
         pairingRequested = true;
+        pairingCodeAttempts += 1;
         try {
-          const number = requestedPairingNumber || config.pairingNumber;
-          const code = await sock.requestPairingCode(number);
+          const code = await requestPairingCodeWithRetry(currentSock);
+          lastPairingCode = code;
           notifyController({ type: 'pairing_code', code });
           if (typeof process.send === 'function') {
             console.log('[pairing] code delivered to the user via private Telegram chat.');
@@ -131,12 +243,14 @@ async function start() {
     }
     if (connection === 'open') {
       pairingRequested = false;
+      pairingCodeAttempts = 0;
+      lastPairingCode = '';
       lastPairingQr = '';
+      reconnectAttempts = 0;
       notifyController({ type: 'connected' });
       console.log(`✅ ${getBotName()} is connected to WhatsApp and online.`);
-      // Scheduled group open/close (.closeat/.openat): start the 1s timer.
-      // Groups checked = groups seen since boot + any group with a schedule
-      // already stored in group-state.json (survives restarts).
+      // Scheduled group open/close (.closeat/.openat): start the 1s timer
+      // ONCE per process. Previously every reconnect stacked another timer.
       try {
         const scheduledGroups = () => {
           const jids = new Set(getKnownGroupJids());
@@ -148,24 +262,34 @@ async function start() {
           } catch {}
           return [...jids];
         };
-        startScheduleTimer(sock, scheduledGroups);
-        checkSchedulesOnce(sock, scheduledGroups()).catch(() => {});
+        if (!scheduleTimerStarted) {
+          startScheduleTimer(currentSock, scheduledGroups);
+          scheduleTimerStarted = true;
+        }
+        checkSchedulesOnce(currentSock, scheduledGroups()).catch(() => {});
       } catch (error) {
         console.error('[schedule] timer start failed:', error.message);
       }
       // Auto-save the linked number as OWNER_NUMBER in .env so .owner
       // works after pairing-code linking even when .env was empty.
-      persistOwnerNumber(sock.user?.id);
+      persistOwnerNumber(currentSock.user?.id);
+      // If .env had no owner yet, config.ownerNumber was '' at boot — pick up
+      // the linked number NOW so owner commands/.menu work immediately
+      // without waiting for a restart.
+      if (!config.ownerNumber) {
+        const linked = String(currentSock.user?.id || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+        if (/^\d{8,15}$/.test(linked)) config.ownerNumber = linked;
+      }
       // Profile bio: 𝗤𝗨𝗘𝗘𝗡 𝗭𝗔𝗥𝗔 𝗠𝗗 𝗕𝗢𝗧 🔥 (owner can change it anytime with .setbio).
-      ensureDefaultBio(sock).catch(error => console.warn('[bio] ensureDefaultBio failed:', error.message));
-      const selfJid = sock.user?.id;
+      ensureDefaultBio(currentSock).catch(error => console.warn('[bio] ensureDefaultBio failed:', error.message));
+      const selfJid = currentSock.user?.id;
       if (selfJid && !welcomeSent && !welcomeSending) {
         welcomeSending = true;
-        const botNumber = await realPhoneNumber(sock, selfJid);
-        const text = `👑 ${getBotName()}\n\n✅ Connection Successful\n🚀 Bot Online Status: Online\n📱 WhatsApp Number: ${botNumber ? `+${botNumber}` : 'Connected'}\n⚙️ Runtime: Node.js ${process.version}\n⏱️ Started: ${new Date(startedAt).toLocaleString()}\n\nType .menu to see the available commands.`;
         try {
+          const botNumber = await realPhoneNumber(currentSock, selfJid);
+          const text = `👑 ${getBotName()}\n\n✅ Connection Successful\n🚀 Bot Online Status: Online\n📱 WhatsApp Number: ${botNumber ? `+${botNumber}` : 'Connected'}\n⚙️ Runtime: Node.js ${process.version}\n⏱️ Started: ${new Date(startedAt).toLocaleString()}\n\nType .menu to see the available commands.`;
           const destNum = botNumber || selfJid.split('@')[0].split(':')[0];
-          await sock.sendMessage(`${destNum}@s.whatsapp.net`, { text });
+          await currentSock.sendMessage(`${destNum}@s.whatsapp.net`, { text });
           writeFileSync(welcomeMarker, new Date().toISOString(), { mode: 0o600 });
           welcomeSent = true;
         } catch (err) {
@@ -175,25 +299,30 @@ async function start() {
       }
     }
     if (connection === 'close') {
-      pairingRequested = false;
-      lastPairingQr = '';
       const statusCode = lastDisconnect?.error?.output?.statusCode;
       const loggedOut = statusCode === DisconnectReason.loggedOut;
       const replaced = statusCode === DisconnectReason.connectionReplaced;
       console.error(`❌ WhatsApp connection closed (${statusCode ?? 'unknown'}).`);
       notifyController({ type: 'connection_closed', statusCode, loggedOut, replaced });
+      if (shuttingDown) return;
       if (loggedOut) {
-        console.error('This session was removed from Linked Devices. Clear .auth_info and pair again.');
+        // Session was removed from Linked Devices on the phone. Reconnecting
+        // can never succeed — exit cleanly so Telegram reports "pair again"
+        // instead of the bot silently stopping.
+        console.error('This session was removed from Linked Devices. Exiting — pair again from Telegram /start.');
+        setTimeout(() => process.exit(0), 500).unref();
         return;
       }
       if (replaced) {
-        console.error('Another connection is using this linked session. Stopping automatic reconnect to avoid a loop.');
+        // Another client is using this session. Reconnecting would fight it
+        // forever (drop loop). Exit so the user re-pairs deliberately.
+        console.error('Another connection is using this linked session. Exiting to avoid a reconnect loop — pair again from Telegram /start if needed.');
+        setTimeout(() => process.exit(0), 500).unref();
         return;
       }
-      if (!shuttingDown) {
-        clearTimeout(reconnectTimer);
-        reconnectTimer = setTimeout(() => start().catch(err => console.error('Reconnect error:', err)), 3000);
-      }
+      pairingRequested = false;
+      lastPairingQr = '';
+      scheduleReconnect(statusCode);
     }
   });
   await sock.connect();
@@ -203,7 +332,9 @@ async function shutdown(signal) {
   if (shuttingDown) return;
   shuttingDown = true;
   clearTimeout(reconnectTimer);
+  try { stopScheduleTimer(); } catch {}
   console.log(`\n${signal}: ${getBotName()} is shutting down...`);
+  try { sock?.ev.removeAllListeners?.(); } catch {}
   try { sock?.end(undefined); } catch {}
   setTimeout(() => process.exit(0), 500).unref();
 }
@@ -213,8 +344,26 @@ process.on('message', async message => {
   if (shuttingDown) return;
   shuttingDown = true;
   clearTimeout(reconnectTimer);
-  try { await sock?.logout(); } catch (error) { console.warn('[logout] WhatsApp logout failed:', error.message); }
+  try { stopScheduleTimer(); } catch {}
+  try {
+    // Remove our listeners FIRST so the 401 'close' event from logout()
+    // cannot trigger a reconnect/exit race, then unlink cleanly. Telegram
+    // deletes the tenant dir after we exit, so no stale session survives
+    // to be auto-restored on the next parent restart.
+    try { sock?.ev.removeAllListeners?.(); } catch {}
+    await sock?.logout();
+  } catch (error) { console.warn('[logout] WhatsApp logout failed:', error.message); }
   setTimeout(() => process.exit(0), 500).unref();
+});
+
+// Never die on an unhandled rejection from a flaky command/API call — log it
+// and keep the WhatsApp session alive. (A single crash here was enough to
+// stop the whole bot and trigger "Your WhatsApp session stopped".)
+process.on('unhandledRejection', (reason) => {
+  console.error('[unhandledRejection]', reason instanceof Error ? reason.message : reason);
+});
+process.on('uncaughtException', (error) => {
+  console.error('[uncaughtException]', error?.message || error);
 });
 
 process.on('SIGINT', () => shutdown('SIGINT'));
@@ -227,7 +376,9 @@ console.log('╚═════════════════════�
 console.log(`⚙️  Mode: ${config.mode}   |   Prefix: ${config.prefix}`);
 console.log(`🟢 Node.js ${process.version}   |   Starting...\n`);
 start().catch(error => {
-  console.error('Startup failed:', error);
+  console.error('Startup failed:', error.message);
   notifyController({ type: 'startup_error', message: error.message });
-  process.exitCode = 1;
+  // Do not exit on a transient startup failure (network down at boot, menu
+  // preload hiccup...). Retry with backoff so the session recovers itself.
+  scheduleReconnect(undefined);
 });

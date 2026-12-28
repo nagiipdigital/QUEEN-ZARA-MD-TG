@@ -1,0 +1,15 @@
+# Secrets — never commit the real Telegram token or tenant .env files
+.env
+.env.*
+!.env.example
+
+# WhatsApp sessions (per-user tenants) — these are private credentials
+.auth_info/
+data/tenants/
+data/telegram-users.json
+data/tmp/
+data/*.json
+
+# Dependencies & logs
+node_modules/
+*.log

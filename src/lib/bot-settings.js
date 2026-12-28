@@ -5,7 +5,8 @@
 //   .setbotimage -> menuImageUrl   (Catbox URL of the new menu image)
 //   .setbotsong  -> menuAudioUrl   (Catbox URL of the new menu music)
 // Values persist in data/owner-settings.json (botName/botDesc/menuImageUrl/
-// menuAudioUrl) so they survive restarts. Empty = built-in default.
+// menuAudioUrl/language/menuImageEnabled/menuAudioEnabled) so they survive
+// restarts. Empty = built-in default.
 //
 // IMPORTANT: this module must NOT import owner.js (circular). It only reads
 // the same JSON file owner.js writes, via getOwnerSettings-like logic.
@@ -82,7 +83,19 @@ export async function uploadToCatbox(buffer, filename) {
 
 /** Download a URL into a Buffer (for menu image/audio fetch + caching). */
 export async function downloadUrlBuffer(url) {
-  const res = await fetch(url, { signal: AbortSignal.timeout(60000) });
+  // Short timeout on purpose: a slow/hung Catbox must never make .menu wait
+  // a minute. Callers fall back to the local assets/ copies.
+  const res = await fetch(url, { signal: AbortSignal.timeout(15000) });
   if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
   return Buffer.from(await res.arrayBuffer());
+}
+
+// ── language (.setlanguage) — canonical implementation lives in i18n.js ────
+export { SUPPORTED_LANGUAGES, normalizeLanguage, getBotLanguage, getLanguageInfo } from './i18n.js';
+
+export function isMenuImageEnabled() {
+  return readSettingsRaw().menuImageEnabled !== false;
+}
+export function isMenuAudioEnabled() {
+  return readSettingsRaw().menuAudioEnabled !== false;
 }

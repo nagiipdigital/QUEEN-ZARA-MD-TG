@@ -3,8 +3,9 @@ import { dirname, join } from 'node:path';
 import { downloadContentFromMessage } from '@whiskeysockets/baileys';
 import { formatRuntime, getMessageText, userNumber, displayUser, realPhoneNumber } from '../lib/format.js';
 import { askKnightAi, buildAiChatPrompt, pushAiHistory, chunkText } from './ai.js';
-import { getBotName, getBotDesc, getBotImageUrl, getBotSongUrl, getBotBio, uploadToCatbox, DEFAULT_BOT_NAME, DEFAULT_BOT_DESC, DEFAULT_MENU_IMAGE_URL, DEFAULT_MENU_AUDIO_URL } from '../lib/bot-settings.js';
-import { fontStyles, normalizeFontName, getCurrentFont, getFontDisplayName, transformWithFont } from '../lib/font-transformer.js';
+import { getBotName, getBotDesc, getBotImageUrl, getBotSongUrl, getBotBio, uploadToCatbox, DEFAULT_BOT_NAME, DEFAULT_BOT_DESC, DEFAULT_MENU_IMAGE_URL, DEFAULT_MENU_AUDIO_URL, getBotLanguage, normalizeLanguage, SUPPORTED_LANGUAGES, getLanguageInfo, isMenuImageEnabled, isMenuAudioEnabled } from '../lib/bot-settings.js';
+import { fontStyles, arabicFontStyles, isArabicFontKey, normalizeFontName, getCurrentFont, getFontDisplayName, transformWithFont } from '../lib/font-transformer.js';
+import { t as tr } from '../lib/i18n.js';
 import { AUTH_DIR, OWNER_SETTINGS_FILE, TMP_DIR } from '../lib/paths.js';
 
 // ── QUEEN ZARA MD · OWNER COMMANDS ──────────────────────────────────────────
@@ -68,6 +69,9 @@ const DEFAULT_SETTINGS = {
   menuImageUrl: '', // .setbotimage Catbox URL (empty = configured Catbox default)
   menuAudioUrl: '', // .setbotsong Catbox URL (empty = configured Catbox default)
   botFont: 'default', // .setbotfont (default = normal text)
+  language: 'en', // .setlanguage en|ar|so (default English)
+  menuImageEnabled: true, // .botsettings image on|off — menu picture on/off
+  menuAudioEnabled: true, // .botsettings music on|off — menu music on/off
 };
 
 // ── persistent settings ─────────────────────────────────────────────────────
@@ -192,6 +196,8 @@ export const ownerCommandDefinitions = [
   { name: 'setbotsong', usage: '.setbotsong (reply to audio) | .setbotsong <audio URL> | .setbotsong (show) | .setbotsong reset', description: 'BOT SETTINGS: change the menu music. Reply to an audio (auto-uploaded to Catbox) or give an audio URL. No args shows current music. Owner only.', category: 'BOT SETTINGS' },
   { name: 'setbotdesc', usage: '.setbotdesc <text> | .setbotdesc (show) | .setbotdesc reset', description: 'BOT SETTINGS: change the footer text under the menu (default: POWERED BY NAGIIP STAR). No args shows current text. Owner only.', category: 'BOT SETTINGS' },
   { name: 'setbotfont', usage: '.setbotfont <font> | .setbotfont (show/list) | .setbotfont reset', description: 'BOT SETTINGS: change the font of ALL bot responses (numbers, @mentions, links and code stay unchanged). No args lists fonts. Owner only.', category: 'BOT SETTINGS' },
+  { name: 'setlanguage', usage: '.setlanguage en|ar|so | .setlanguage (show) | .setlanguage reset', description: 'BOT SETTINGS: choose bot language — English (default), Arabic or Somali. Owner only.', category: 'BOT SETTINGS' },
+  { name: 'botsettings', usage: '.botsettings [show|image on/off|music on/off|language <code>|reset [all|image|music|language|name|desc|font]]', description: 'BOT SETTINGS: show all settings, turn menu image/music on or off, change language, or reset one/all. Owner only.', category: 'BOT SETTINGS' },
 ];
 
 const OWNER_COMMANDS = new Set(ownerCommandDefinitions.map(c => c.name));
@@ -228,6 +234,7 @@ function ownerDmJid(sock, ownerNumber) {
 }
 
 function onOff(value) { return value ? 'ON ✅' : 'OFF ❌'; }
+function onOffL(value) { return value ? tr('on') : tr('off'); }
 
 function parseToggle(args, current) {
   const v = args[0]?.toLowerCase();
@@ -373,7 +380,7 @@ export async function executeOwnerCommand({ sock, msg, command, args, reply, own
   const settings = getOwnerSettings();
 
   if (command !== 'getpp' && !isBotOwner({ sock, msg, ownerNumber })) {
-    await reply('🔒 *Owner Only*\n\nThis command can only be used by the bot owner (the number this bot is linked to).');
+    await reply(`🔒 *${tr('ownerOnly')}*`);
     return;
   }
 
@@ -437,9 +444,9 @@ export async function executeOwnerCommand({ sock, msg, command, args, reply, own
       const s = getOwnerSettings();
       const effPrefix = getEffectivePrefix(prefix);
       await reply(
-        `╭━━〔 ⚙️ ${getBotName()} SETTINGS 〕━━╮\n` +
-        `┃ 🔐 Mode: ${s.mode}\n` +
-        `┃ 🔖 Prefix: ${effPrefix}\n` +
+        `╭━━〔 ⚙️ ${getBotName()} ${tr('botSettingsTitle')} 〕━━╮\n` +
+        `┃ 🔐 ${tr('mode')}: ${s.mode === 'private' ? tr('privateMode') : tr('publicMode')}\n` +
+        `┃ 🔖 ${tr('prefix')}: ${effPrefix}\n` +
         `┃ 🗑️ Antidelete: ${onOff(s.antidelete)}\n` +
         `┃ 😀 Autoreact: ${onOff(s.autoreact)} ${s.autoreact ? `(${s.autoreactEmojis.join(' ')})` : ''}\n` +
         `┃ 👁️ Autostatusview: ${onOff(s.autostatusview)}\n` +
@@ -449,12 +456,15 @@ export async function executeOwnerCommand({ sock, msg, command, args, reply, own
         `┃ 📵 Anticall: ${onOff(s.anticall)}\n` +
         `┃ 🔒 Pmblocker: ${onOff(s.pmblocker)}\n` +
         `┃ 🤖 Aianswer: ${onOff(s.aianswer)}\n` +
-        `┃ 🏷️ Bot Name: ${getBotName()}${s.botName ? '' : ' (default)'}\n` +
-        `┃ 📝 Bot Desc: ${getBotDesc()}${s.botDesc ? '' : ' (default)'}\n` +
+        `┃ 🏷️ ${tr('name')}: ${getBotName()}${s.botName ? '' : ' ' + tr('defaultTag')}\n` +
+        `┃ 📝 ${tr('desc')}: ${getBotDesc()}${s.botDesc ? '' : ' ' + tr('defaultTag')}\n` +
         `┃ 🖼️ Bot Image: ${getBotImageUrl() || DEFAULT_MENU_IMAGE_URL}\n` +
         `┃ 🎵 Bot Song: ${getBotSongUrl() || DEFAULT_MENU_AUDIO_URL}\n` +
-        `┃ 🔤 Bot Font: ${getFontDisplayName(getCurrentFont())} (${getCurrentFont()})\n` +
-        `┃ ⏱️ Uptime: ${startedAt ? formatRuntime((Date.now() - startedAt) / 1000) : '-'}\n` +
+        `┃ 🔤 ${tr('font')}: ${getFontDisplayName(getCurrentFont())} (${getCurrentFont()})\n` +
+        `┃ 🌍 ${tr('language')}: ${getLanguageInfo().flag} ${getLanguageInfo().name} (${getLanguageInfo().code})\n` +
+        `┃ 🖼️ ${tr('menuImage')}: ${onOffL(isMenuImageEnabled())}\n` +
+        `┃ 🎵 ${tr('menuMusic')}: ${onOffL(isMenuAudioEnabled())}\n` +
+        `┃ ⏱️ ${tr('uptime')}: ${startedAt ? formatRuntime((Date.now() - startedAt) / 1000) : '-'}\n` +
         `╰━━━━━━━━━━━━━━━━━━━━╯\n\nToggle any with ${effPrefix}<setting> on|off`,
       );
       return;
@@ -767,11 +777,36 @@ export async function executeOwnerCommand({ sock, msg, command, args, reply, own
 
 
     case 'setbotfont': {
-      const fontList = Object.entries(fontStyles).map(([key, v]) => `• ${key} — ${v.name}`).join('\n');
+      const langNow = getBotLanguage();
+      const isAr = langNow === 'ar';
+      const fontList = isAr
+        ? Object.entries(arabicFontStyles).map(([key, v]) => `• ${key} — ${v.name}`).join('\n')
+        : Object.entries(fontStyles).map(([key, v]) => `• ${key} — ${v.name}`).join('\n');
       const currentKey = getCurrentFont();
       const currentName = getFontDisplayName(currentKey);
       const rawArg = args.join(' ').trim();
       if (!rawArg) {
+        if (isAr) {
+          const arPreview = Object.keys(arabicFontStyles)
+            .map(k => `➤ ${k} - ${transformWithFont('السلام عليكم QUEEN ZARA', k)}`).join('\n');
+          await reply(
+            `╭──❍「 *إعدادات الخط* 」❍\n` +
+            `│ *الخط الحالي:* ${currentName} (${currentKey})\n` +
+            `│\n` +
+            `│ *الخطوط العربية المتاحة:*\n` +
+            `│ ${arPreview.replaceAll('\n', '\n│ ')}\n` +
+            `│\n` +
+            `│ *كيفية التغيير:*\n` +
+            `│ ${prefix}setbotfont <font>\n` +
+            `│ مثال: ${prefix}setbotfont arbold\n` +
+            `│\n` +
+            `│ *ملاحظة:* الخطوط اللاتينية لا تعمل مع العربية، لذلك هذه الخطوط مصممة خصيصًا للعربية.\n` +
+            `│ الأرقام والروابط والرموز تبقى كما هي.\n` +
+            `│\n` +
+            `╰─────────❍`
+          );
+          return;
+        }
         const previewLines = ['default','bold','italic','monospace','fancy','double','sans','tiny','smallcaps','serifitalic','serifbold','underline','strike']
           .map(k => `➤ ${k} - ${transformWithFont('Nagiip Star MD', k)}`).join('\n');
         await reply(
@@ -800,25 +835,145 @@ export async function executeOwnerCommand({ sock, msg, command, args, reply, own
       }
       const lower = rawArg.toLowerCase();
       if (['reset','default','normal','off','none'].includes(lower)) {
-        updateOwnerSettings({ botFont: 'default' });
-        await reply(`✅ *Font Updated!*\n\n*New Font:* Default (normal text)\n\nBot responses are back to normal text.\nType ${prefix}menu to confirm.`);
+        updateOwnerSettings({ botFont: isAr ? 'ardefault' : 'default' });
+        await reply(isAr
+          ? `✅ *تم تحديث الخط!*\n\n*الخط الجديد:* العربية الافتراضية (ardefault)\n\nأصبحت الردود نصًا عاديًا.\nاكتب ${prefix}menu للتحقق.`
+          : `✅ *Font Updated!*\n\n*New Font:* Default (normal text)\n\nBot responses are back to normal text.\nType ${prefix}menu to confirm.`);
         return;
       }
       const fontKey = normalizeFontName(rawArg);
       if (!fontKey) {
-        await reply(`❌ *Invalid Font!*\n\nAvailable fonts:\n${fontList}\n\n*Example:* ${prefix}setbotfont sans\n*Reset:* ${prefix}setbotfont reset`);
+        await reply(isAr
+          ? `❌ *خط غير صالح!*\n\nالخطوط العربية المتاحة:\n${fontList}\n\n*مثال:* ${prefix}setbotfont arbold\n*إعادة الضبط:* ${prefix}setbotfont reset`
+          : `❌ *Invalid Font!*\n\nAvailable fonts:\n${fontList}\n\n*Example:* ${prefix}setbotfont sans\n*Reset:* ${prefix}setbotfont reset`);
+        return;
+      }
+      // Wrong-script guard: Latin font while Arabic, or Arabic font while non-Arabic.
+      if (isAr && !isArabicFontKey(fontKey)) {
+        await reply(`⚠️ الخط «${fontKey}» لاتيني ولا يعمل مع العربية.\n\nاستخدم خطًا عربيًا: ardefault, arbold, arunderline, arstrike, arfancy, arsmall\n\nمثال: ${prefix}setbotfont arbold`);
+        return;
+      }
+      if (!isAr && isArabicFontKey(fontKey)) {
+        await reply(`⚠️ Font "${fontKey}" is an Arabic font — it only works when the language is Arabic.\n\nFirst set: ${prefix}setlanguage ar\nThen: ${prefix}setbotfont ${fontKey}`);
         return;
       }
       updateOwnerSettings({ botFont: fontKey });
-      const preview = transformWithFont(`${getBotName()} — Hello World 123`, fontKey);
-      await reply(
-        `✅ *Font Updated!*\n\n` +
-        `*New Font:* ${getFontDisplayName(fontKey)} (${fontKey})\n` +
-        `*Preview:* ${preview}\n\n` +
-        `From now on, ALL bot responses use this font — except numbers, @mentions, links and code, which stay unchanged.\n\n` +
-        `Type ${prefix}menu to see it everywhere.\n` +
-        `Reset anytime: ${prefix}setbotfont reset`
-      );
+      const previewSample = isAr ? 'السلام عليكم QUEEN ZARA 123' : `${getBotName()} — Hello World 123`;
+      const preview = transformWithFont(previewSample, fontKey);
+      await reply(isAr
+        ? `✅ *تم تحديث الخط!*\n\n*الخط الجديد:* ${getFontDisplayName(fontKey)} (${fontKey})\n*معاينة:* ${preview}\n\nمن الآن ستستخدم جميع ردود البوت هذا الخط — عدا الأرقام والروابط والرموز.\n\nاكتب ${prefix}menu للتحقق في كل مكان.\nإعادة الضبط: ${prefix}setbotfont reset`
+        : `✅ *Font Updated!*\n\n*New Font:* ${getFontDisplayName(fontKey)} (${fontKey})\n*Preview:* ${preview}\n\nFrom now on, ALL bot responses use this font — except numbers, @mentions, links and code, which stay unchanged.\n\nType ${prefix}menu to see it everywhere.\nReset anytime: ${prefix}setbotfont reset`);
+      return;
+    }
+
+
+    case 'setlanguage': {
+      const langArg = (args[0] || '').trim();
+      const current = getLanguageInfo();
+      if (!langArg) {
+        const list = SUPPORTED_LANGUAGES.map(l => `${l.code === current.code ? '✅' : '•'} ${l.flag} ${l.name} (${l.native}) — ${prefix}setlanguage ${l.code}`).join('\n');
+        await reply(`🌍 *${tr('language')}*\n\n${tr('language')}: ${current.flag} *${current.name}* (${current.code})\n\n${list}\n\n${prefix}setlanguage en|ar|so\n${prefix}setlanguage reset`);
+        return;
+      }
+      if (['reset','default'].includes(langArg.toLowerCase())) {
+        const patch = { language: 'en' };
+        // Arabic font cannot stay active in English — reset it with the language.
+        if (isArabicFontKey(getOwnerSettings().botFont)) patch.botFont = 'default';
+        updateOwnerSettings(patch);
+        await reply(`✅ ${tr('langReset', 'en')}: 🇬🇧 *English* (en)\n\n${prefix}menu`);
+        return;
+      }
+      const code = normalizeLanguage(langArg);
+      if (!code) { await reply(`⚠️ Invalid language: *${langArg}*\n\nUse one of: en (English), ar (Arabic), so (Somali)\nExample: ${prefix}setlanguage so`); return; }
+      const patch = { language: code };
+      const curFont = getOwnerSettings().botFont;
+      if (code === 'ar' && !isArabicFontKey(curFont)) patch.botFont = 'ardefault';
+      if (code !== 'ar' && isArabicFontKey(curFont)) patch.botFont = 'default';
+      updateOwnerSettings(patch);
+      const info = getLanguageInfo(code);
+      const fontNote = code === 'ar'
+        ? '\n\n🎨 تم تفعيل الخط العربي الافتراضي (ardefault) — جرّب: .setbotfont arbold'
+        : code === 'so'
+          ? '\n\n🎨 Font-ka waxaa dib loogu celiyay default (Latin font ma shaqeynayo Arabic-ga kaliya).'
+          : '';
+      await reply(`✅ ${tr('langChanged', code)}: ${info.flag} *${info.native}* (${code})${fontNote}\n\n${tr('typeHelp', code)} ${prefix}botsettings ${tr('toSeeCommands', code)}`);
+      return;
+    }
+
+    case 'botsettings': {
+      const sub = (args[0] || 'show').toLowerCase();
+      const s2 = getOwnerSettings();
+      const effPrefix = getEffectivePrefix(prefix);
+      const langInfo = getLanguageInfo();
+      const showSettings = async () => {
+        await reply(
+          `╭━━〔 ⚙️ ${getBotName()} ${tr('botSettingsTitle')} 〕━━╮\n` +
+          `┃ 🏷️ ${tr('name')}: ${getBotName()}${s2.botName ? '' : ' ' + tr('defaultTag')}\n` +
+          `┃ 📝 ${tr('desc')}: ${getBotDesc()}${s2.botDesc ? '' : ' ' + tr('defaultTag')}\n` +
+          `┃ 🌍 ${tr('language')}: ${langInfo.flag} ${langInfo.name} (${langInfo.code})\n` +
+          `┃ 🖼️ ${tr('menuImage')}: ${onOffL(isMenuImageEnabled())}\n` +
+          `┃ 🎵 ${tr('menuMusic')}: ${onOffL(isMenuAudioEnabled())}\n` +
+          `┃ 🔤 ${tr('font')}: ${getFontDisplayName(getCurrentFont())} (${getCurrentFont()})\n` +
+          `┃ 🔖 ${tr('prefix')}: ${effPrefix}\n` +
+          `┃ 🔐 ${tr('mode')}: ${s2.mode === 'private' ? tr('privateMode') : tr('publicMode')}\n` +
+          `╰━━━━━━━━━━━━━━━━━━━━╯\n\n` +
+          `*Controls:*\n` +
+          `• ${effPrefix}botsettings image on|off\n` +
+          `• ${effPrefix}botsettings music on|off\n` +
+          `• ${effPrefix}botsettings language en|ar|so\n` +
+          `• ${effPrefix}botsettings reset all|image|music|language|name|desc|font\n` +
+          `• ${effPrefix}setbotimage / ${effPrefix}setbotsong / ${effPrefix}setbotname / ${effPrefix}setbotdesc / ${effPrefix}setbotfont / ${effPrefix}setlanguage`
+        );
+      };
+      if (sub === 'show' || sub === 'settings') { await showSettings(); return; }
+      if (sub === 'image') {
+        const v = args[1]?.toLowerCase();
+        if (!v) { await reply(`🖼️ Menu Image: ${onOff(isMenuImageEnabled())}\n\nUsage: ${effPrefix}botsettings image on|off`); return; }
+        if (!['on','off','enable','disable','true','false','1','0'].includes(v)) { await reply(`⚠️ Usage: ${effPrefix}botsettings image on|off`); return; }
+        const on = ['on','enable','true','1'].includes(v);
+        updateOwnerSettings({ menuImageEnabled: on });
+        await reply(`✅ ${on ? tr('imageOn') : tr('imageOff')}`);
+        return;
+      }
+      if (sub === 'music' || sub === 'audio' || sub === 'song') {
+        const v = args[1]?.toLowerCase();
+        if (!v) { await reply(`🎵 Menu Music: ${onOff(isMenuAudioEnabled())}\n\nUsage: ${effPrefix}botsettings music on|off`); return; }
+        if (!['on','off','enable','disable','true','false','1','0'].includes(v)) { await reply(`⚠️ Usage: ${effPrefix}botsettings music on|off`); return; }
+        const on = ['on','enable','true','1'].includes(v);
+        updateOwnerSettings({ menuAudioEnabled: on });
+        await reply(`✅ ${on ? tr('musicOn') : tr('musicOff')}`);
+        return;
+      }
+      if (sub === 'language' || sub === 'lang') {
+        const code = normalizeLanguage(args[1]);
+        if (!code) { await reply(`⚠️ Usage: ${effPrefix}botsettings language en|ar|so`); return; }
+        const patch = { language: code };
+        const curFont = getOwnerSettings().botFont;
+        if (code === 'ar' && !isArabicFontKey(curFont)) patch.botFont = 'ardefault';
+        if (code !== 'ar' && isArabicFontKey(curFont)) patch.botFont = 'default';
+        updateOwnerSettings(patch);
+        const info = getLanguageInfo(code);
+        await reply(`✅ ${tr('langChanged', code)}: ${info.flag} *${info.native}* (${code})`);
+        return;
+      }
+      if (sub === 'reset') {
+        const target = (args[1] || 'all').toLowerCase();
+        if (target === 'all') {
+          updateOwnerSettings({ botName: '', botDesc: '', menuImageUrl: '', menuAudioUrl: '', botFont: 'default', language: 'en', menuImageEnabled: true, menuAudioEnabled: true });
+          await reply(`✅ *${tr('resetAll')}*\n\n• ${tr('name')}, ${tr('desc')}, image, song, ${tr('font')} → default\n• ${tr('language')} → English\n• ${tr('menuImage')}/${tr('menuMusic')} → ON\n\n${effPrefix}menu`);
+          return;
+        }
+        const map = {
+          image: { menuImageUrl: '' }, music: { menuAudioUrl: '' }, song: { menuAudioUrl: '' },
+          language: { language: 'en' }, name: { botName: '' }, desc: { botDesc: '' }, font: { botFont: 'default' },
+          media: { menuImageEnabled: true, menuAudioEnabled: true },
+        };
+        if (!map[target]) { await reply(`⚠️ Usage: ${effPrefix}botsettings reset all|image|music|language|name|desc|font`); return; }
+        updateOwnerSettings(map[target]);
+        await reply(`✅ ${tr('resetDone')}: *${target}* → default.`);
+        return;
+      }
+      await reply(`⚠️ Unknown option: *${sub}*\n\nUsage: ${effPrefix}botsettings [show|image on/off|music on/off|language <code>|reset [all|image|music|language|name|desc|font]]`);
       return;
     }
 
@@ -1105,7 +1260,11 @@ export async function handleAntideleteRevoke({ sock, update, ownerNumber }) {
 
   // DMs: resend to the owner (the number this bot is linked to). Groups: resend in the group.
   const isGroup = entry.jid.endsWith('@g.us');
+  // ownerDmJid() can return '' when ownerNumber is empty AND sock.user is
+  // not ready yet — never call sendMessage with an empty JID (it throws and,
+  // unhandled, could kill the worker). Fall back to the original chat.
   const destJid = isGroup ? entry.jid : (ownerDmJid(sock, ownerNumber) || entry.jid);
+  if (!destJid) return;
 
   try {
     if (entry.media && entry.node && ['image', 'video', 'audio', 'document'].includes(entry.media)) {
