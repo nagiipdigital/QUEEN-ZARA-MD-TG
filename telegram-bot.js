@@ -295,6 +295,7 @@ function editProgress(worker, text) {
 function stopProgress(worker, finalText) {
   if (worker.progressTimer) clearInterval(worker.progressTimer);
   worker.progressTimer = null;
+  if (worker.watchdogTimer) { clearTimeout(worker.watchdogTimer); worker.watchdogTimer = null; }
   if (finalText) editProgress(worker, finalText);
 }
 
@@ -306,6 +307,22 @@ function animateProgress(worker, mode) {
     editProgress(worker, progressText(mode, frame));
   }, 1200);
   worker.progressTimer.unref?.();
+  // WATCHDOG (VPS hang fix): if the WhatsApp worker never reports back —
+  // no code, no QR, no error, no connect — within 90 seconds, kill the
+  // stuck attempt and tell the user clearly instead of animating
+  // "GENERATING PAIRING CODE" forever. The worker child also has its own
+  // 25s-per-attempt timeout now, so this is the last-resort safety net for
+  // a hung socket / dead network / silent WhatsApp refusal.
+  if (worker.watchdogTimer) clearTimeout(worker.watchdogTimer);
+  worker.watchdogTimer = setTimeout(() => {
+    if (!worker.progressMessageId) return;
+    if (worker.connected || worker.lastPairingCode || worker.lastQr) return;
+    console.error(`[worker ${worker.chatId}] pairing watchdog: no result after 90s — stopping stuck attempt.`);
+    stopProgress(worker, '╭─ ⚠️ <b>PAIRING TIMED OUT</b> ─╮\n\nWhatsApp did not respond in time. This usually means the server/IP is slow or WhatsApp is rate-limiting pairing codes.\n\n1️⃣ Wait a few minutes and try again, or\n2️⃣ Use <b>PAIR WITH QR CODE</b> instead.\n\nSend /start to retry.');
+    void sendMessage(worker.chatId, '⏱️ <b>Pairing timed out.</b>\nWhatsApp never returned a code. Try again from /start, or use PAIR WITH QR CODE.', { parse_mode: 'HTML' }).catch(() => {});
+    try { worker.child.kill('SIGTERM'); } catch {}
+  }, 90000);
+  worker.watchdogTimer.unref?.();
 }
 
 async function beginWorker(telegramId, chatId, workerMode, phone = '', displayMode = workerMode) {

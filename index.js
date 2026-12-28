@@ -115,19 +115,66 @@ async function requestPairingCodeWithRetry(socket) {
   // throws. Retry a few times with growing delays so a transient failure
   // (or the "code ready" message arriving before the code itself) no longer
   // leaves the user with an empty pairing message.
+  // CRITICAL (VPS hang fix): Baileys' requestPairingCode awaits WhatsApp's
+  // companion_hello reply. On some VPS networks / IPs WhatsApp never replies
+  // (rate-overlimit / bad-request / silent drop), and the underlying query
+  // timeout defaults to 60s — with 4 sequential retries the user stared at
+  // "GENERATING PAIRING CODE" for minutes with no error and no code.
+  // So: wrap EACH attempt in its own hard timeout (25s), surface WhatsApp's
+  // real error code to the user, and only retry transient failures. A
+  // rate-limit (429/rate-overlimit) or bad-request (400) will NOT succeed on
+  // retry within seconds — fail fast with a clear message instead of hanging.
+  const describePairingError = (error) => {
+    const code = error?.output?.statusCode ?? error?.statusCode ?? '';
+    const msg = String(error?.message || error || '');
+    const low = msg.toLowerCase();
+    if (String(code) === '429' || low.includes('rate') || low.includes('overlimit') || low.includes('too many')) {
+      return 'WhatsApp rate-limited this number/IP (429). Wait 10–30 minutes, then try again — or use PAIR WITH QR CODE.';
+    }
+    if (String(code) === '400' || low.includes('bad-request') || low.includes('bad request')) {
+      return 'WhatsApp rejected the pairing request (400 bad-request). Check the number includes the country code with no "+" or spaces (e.g. 252612345678), then try again.';
+    }
+    if (String(code) === '408' || low.includes('timed out') || low.includes('timeout')) {
+      return 'WhatsApp did not answer in time (timeout). This VPS/IP may be slow or blocked by WhatsApp — try again, or use PAIR WITH QR CODE.';
+    }
+    if (String(code) === '401' || low.includes('logged out') || low.includes('loggedout')) {
+      return 'This WhatsApp session was logged out. Send /start to pair again.';
+    }
+    return `Could not generate a pairing code${code ? ` (WhatsApp ${code})` : ''}: ${msg || 'unknown error'}`;
+  };
+  const withTimeout = (promise, ms) => Promise.race([
+    promise,
+    new Promise((_, reject) => setTimeout(() => {
+      const err = new Error(`Timed out waiting for WhatsApp pairing reply after ${ms}ms`);
+      err.output = { statusCode: 408 };
+      reject(err);
+    }, ms)),
+  ]);
   let lastError;
-  for (let attempt = 1; attempt <= 4; attempt++) {
+  for (let attempt = 1; attempt <= 3; attempt++) {
     try {
-      const code = await socket.requestPairingCode(number);
+      console.log(`[pairing] requesting code for +${number} (attempt ${attempt}/3)...`);
+      const code = await withTimeout(socket.requestPairingCode(number), 25000);
       const clean = String(code || '').trim();
-      if (clean) return clean;
+      if (clean) {
+        console.log(`[pairing] code received on attempt ${attempt}.`);
+        return clean;
+      }
       lastError = new Error('WhatsApp returned an empty pairing code');
     } catch (error) {
       lastError = error;
+      console.error(`[pairing] attempt ${attempt} failed:`, error?.message || error, error?.output?.statusCode ? `(status ${error.output.statusCode})` : '');
     }
-    if (attempt < 4) await new Promise(r => setTimeout(r, attempt * 3000));
+    // Fail fast on non-retryable WhatsApp rejections — retrying a 400/429
+    // seconds later only deepens the rate limit and looks like a hang.
+    const status = String(lastError?.output?.statusCode ?? lastError?.statusCode ?? '');
+    const m = String(lastError?.message || '').toLowerCase();
+    const nonRetryable = status === '400' || status === '401' || status === '429'
+      || m.includes('rate') || m.includes('overlimit') || m.includes('bad-request');
+    if (nonRetryable) break;
+    if (attempt < 3) await new Promise(r => setTimeout(r, attempt * 3000));
   }
-  throw lastError || new Error('Could not request a pairing code');
+  throw new Error(describePairingError(lastError));
 }
 
 async function start() {
