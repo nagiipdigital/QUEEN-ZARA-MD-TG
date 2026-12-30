@@ -5,30 +5,28 @@ After=network-online.target
 
 [Service]
 Type=simple
-User=queen-zara
-Group=queen-zara
-WorkingDirectory=/opt/queen-zara-md
-EnvironmentFile=/etc/queen-zara-md.env
-Environment=NODE_ENV=production
-ExecStart=/usr/bin/node /opt/queen-zara-md/telegram-bot.js
+User=root
+Group=root
+WorkingDirectory=/root/QUEEN-ZARA-MD-TG
+ExecStart=/root/.nvm/versions/node/v22.24.0/bin/node /root/QUEEN-ZARA-MD-TG/telegram-bot.js
 Restart=always
 RestartSec=5
 TimeoutStopSec=30
 KillSignal=SIGTERM
 UMask=0077
 
-# Keep application code read-only to the service; only session/runtime data
-# under data/ is writable. Secrets are loaded from /etc/queen-zara-md.env.
+# This unit matches the current VPS layout and Node.js NVM installation.
+# The application reads its existing .env; only data/ is writable by the unit.
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
-ProtectHome=true
+ProtectHome=false
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true
 LockPersonality=true
 RestrictSUIDSGID=true
-ReadWritePaths=/opt/queen-zara-md/data
+ReadWritePaths=/root/QUEEN-ZARA-MD-TG/data
 
 [Install]
 WantedBy=multi-user.target

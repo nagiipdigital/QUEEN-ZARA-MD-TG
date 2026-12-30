@@ -114,31 +114,7 @@ Optional PM2 Runtime entrypoint: install PM2 in the image/install step with `npm
 
 ### 🧰 Ubuntu/Debian VPS with systemd
 
-The project ZIP includes `bot.service`. Install Node.js 20 or newer system-wide first, then upload the ZIP to the VPS and run:
-
-```bash
-sudo unzip -q ~/QUEEN-ZARA-MD-multiuser.zip -d /opt
-sudo mv /opt/QUEEN-ZARA-MD /opt/queen-zara-md
-sudo useradd --system --user-group --home-dir /opt/queen-zara-md --no-create-home --shell /usr/sbin/nologin queen-zara
-sudo chown -R queen-zara:queen-zara /opt/queen-zara-md
-sudo -u queen-zara npm ci --omit=dev --prefix /opt/queen-zara-md
-sudo chown -R root:root /opt/queen-zara-md
-sudo chown -R queen-zara:queen-zara /opt/queen-zara-md/data
-
-# Store the Telegram token outside the project (do not commit or share it)
-sudo install -o root -g root -m 600 /dev/null /etc/queen-zara-md.env
-sudo nano /etc/queen-zara-md.env
-# Add: TELEGRAM_BOT_TOKEN=your_token_from_BotFather
-# Optional: MAX_WHATSAPP_SESSIONS=50
-
-command -v node  # Ensure Node is system-wide (e.g. /usr/bin/node or /usr/local/bin/node), not only inside a user's nvm directory.
-sudo cp /opt/queen-zara-md/bot.service /etc/systemd/system/bot.service
-sudo systemctl daemon-reload
-sudo systemctl enable --now bot.service
-sudo systemctl status bot.service
-```
-
-Follow logs with `sudo journalctl -u bot.service -f`; restart with `sudo systemctl restart bot.service`. The unit restarts the bot after a crash and starts it at boot. Keep `/opt/queen-zara-md/data/` on the VPS and back it up securely: it contains per-user WhatsApp sessions and settings. The ZIP intentionally omits `.env` and runtime session data, so users need to pair again on a fresh VPS unless you securely migrate that data separately.
+The included `bot.service` is configured for the VPS layout `/root/QUEEN-ZARA-MD-TG` and Node.js installed through NVM at `/root/.nvm/versions/node/v22.24.0/bin/node`. Follow the [VPS systemd guide](VPS-SYSTEMD.md) to install dependencies, enable the service, check logs and update the bot. If you use a different project path or Node.js version, update the paths in `bot.service` first.
 
 <details>
 <summary><a href="https://www.wispbyte.com"><img src="https://img.shields.io/badge/🖥️%20WISPBYTE%20/%20PTERODACTYL-Panel%20Hosting-2ea44f?style=for-the-badge&logo=gnubash&logoColor=white" /></a></summary>
