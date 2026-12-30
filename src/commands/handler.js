@@ -269,10 +269,8 @@ export function createMessageHandler({ sock, startedAt, mode: bootMode, prefix: 
               await sock.sendMessage(jid, { react: { text: '🚀', key: msg.key } }).catch(error => {
                 console.warn('Could not react to menu command:', error.message);
               });
-              // "Loading..." first — exactly as before. Then ONE menu
-              // moment: picture + full commands caption AND the music
-              // are sent together (in parallel, small 400px picture) so
-              // they all arrive at the same time, fast.
+              // "Loading..." first, then the picture with menu caption,
+              // followed by the music.
               await reply(tr('loading')).catch(error => console.warn('[menu] Loading... send failed:', error.message));
               let menuText = '';
               try {
@@ -289,25 +287,24 @@ export function createMessageHandler({ sock, startedAt, mode: bootMode, prefix: 
                 console.error('[menu] buildMenu failed:', error.message);
                 menuText = `👑 ${getBotName()}\n\n✅ ${tr('online')} — ${tr('typeHelp')} ${prefix}help ${tr('toSeeCommands')}`;
               }
-              // Picture + caption and music TOGETHER (parallel sends).
-              // Picture is the small 400px local/custom image, so the
-              // upload is fast and both land at the same moment.
-              const menuImagePromise = (async () => {
-                if (!isMenuImageEnabled()) { await reply(menuText).catch(e => console.error('[menu] text send failed:', e.message)); return; }
+              // Send the menu picture + caption first; audio is sent below.
+              if (!isMenuImageEnabled()) {
+                await reply(menuText).catch(e => console.error('[menu] text send failed:', e.message));
+              } else {
                 const menuImage = await getFastMenuImage().catch(() => null);
                 if (menuImage?.length) {
                   try {
                     await sendFont(jid, { image: menuImage, caption: menuText }, { quoted: msg });
-                    return;
                   } catch (error) {
                     console.warn('[menu] image send failed, falling back to text:', error.message);
+                    await reply(menuText).catch(e => console.error('[menu] text send failed:', e.message));
                   }
+                } else {
+                  await reply(menuText).catch(e => console.error('[menu] text send failed:', e.message));
                 }
-                await reply(menuText).catch(e => console.error('[menu] text send failed:', e.message));
-              })();
-              const menuAudioPromise = (async () => {
-                try {
-                  if (!isMenuAudioEnabled()) return;
+              }
+              try {
+                if (isMenuAudioEnabled()) {
                   const menuAudio = instantMenuAudio();
                   if (menuAudio?.length) {
                     await sock.sendMessage(jid, {
@@ -316,11 +313,10 @@ export function createMessageHandler({ sock, startedAt, mode: bootMode, prefix: 
                       fileName: `${getBotName()} - Menu Music.mp3`,
                     }, { quoted: msg });
                   }
-                } catch (error) {
-                  console.warn('[menu] audio send failed:', error.message);
                 }
-              })();
-              await Promise.allSettled([menuImagePromise, menuAudioPromise]);
+              } catch (error) {
+                console.warn('[menu] audio send failed:', error.message);
+              }
               // Refresh Catbox cache in the background for next time —
               // never blocks this .menu.
               refreshMenuMediaInBackground();
