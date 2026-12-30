@@ -1,0 +1,34 @@
+[Unit]
+Description=QUEEN ZARA MD Telegram and WhatsApp Bot
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=queen-zara
+Group=queen-zara
+WorkingDirectory=/opt/queen-zara-md
+EnvironmentFile=/etc/queen-zara-md.env
+Environment=NODE_ENV=production
+ExecStart=/usr/bin/node /opt/queen-zara-md/telegram-bot.js
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+KillSignal=SIGTERM
+UMask=0077
+
+# Keep application code read-only to the service; only session/runtime data
+# under data/ is writable. Secrets are loaded from /etc/queen-zara-md.env.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+RestrictSUIDSGID=true
+ReadWritePaths=/opt/queen-zara-md/data
+
+[Install]
+WantedBy=multi-user.target
